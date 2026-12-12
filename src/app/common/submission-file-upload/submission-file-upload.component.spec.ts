@@ -1,16 +1,57 @@
 import JSZip from 'jszip';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import {HttpClient, provideHttpClient} from '@angular/common/http';
+import {HttpClient, HttpEventType, HttpResponse, provideHttpClient} from '@angular/common/http';
 import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
 import {TestBed} from '@angular/core/testing';
 import {MatDialog} from '@angular/material/dialog';
-import {BehaviorSubject} from 'rxjs';
+import {BehaviorSubject, Subject, of, throwError} from 'rxjs';
+import {Task} from 'src/app/api/models/task';
+import {
+  SubmissionWorkingFile,
+  SubmissionWorkingFiles,
+  SubmissionWorkingFilesService,
+} from 'src/app/api/services/submission-working-files.service';
 import {FileDownloaderService} from 'src/app/common/file-downloader/file-downloader.service';
 import {DoubtfireConstants} from 'src/app/config/constants/doubtfire-constants';
 import {SubmissionFileUploadComponent} from './submission-file-upload.component';
 
 const UPLOAD_URL = 'http://localhost/api/projects/1/task_def_id/2/submission';
 const PREVIOUS_FILES_URL = 'http://localhost/api/projects/1/task_def_id/2/submission_files';
+const SUBMIT_URL = 'http://localhost/api/projects/1/task_def_id/2/working_files/submit';
+const TASK = {project: {id: 1}, definition: {id: 2}} as unknown as Task;
+
+function savedFile(
+  key: string,
+  filename: string,
+  overrides: Partial<SubmissionWorkingFile> = {},
+): SubmissionWorkingFile {
+  return {
+    key,
+    filename,
+    content_type: null,
+    byte_size: 5,
+    sha256: `sha:${key}`,
+    previous_sha256: null,
+    changed_since_submission: true,
+    uploaded_at: '2026-12-12T00:00:00Z',
+    uploaded_by: null,
+    ...overrides,
+  };
+}
+
+/** A stand-in for the working files service, so the saved-files tests don't need the network. */
+function fakeWorkingFiles(saved: SubmissionWorkingFiles, filled = saved) {
+  return {
+    list: vi.fn(() => of(saved)),
+    fillFromLastSubmission: vi.fn(() => of(filled)),
+    download: vi.fn(() => of(new Blob(['saved']))),
+    upload: vi.fn(),
+    remove: vi.fn(() => of({})),
+    clear: vi.fn(() => of({})),
+    restore: vi.fn(),
+    submitUrl: vi.fn(() => SUBMIT_URL),
+  };
+}
 
 function makeFile(name: string, content = 'content'): File {
   return new File([content], name);
@@ -32,6 +73,8 @@ describe('SubmissionFileUploadComponent', () => {
       previousFiles?: Blob | Error;
       requireChangedFile?: boolean;
       files?: SubmissionFileUploadComponent['files'];
+      workingFiles?: ReturnType<typeof fakeWorkingFiles>;
+      submittedBefore?: boolean;
     } = {},
   ): SubmissionFileUploadComponent {
     const built = new SubmissionFileUploadComponent(
@@ -39,6 +82,8 @@ describe('SubmissionFileUploadComponent', () => {
       TestBed.inject(DoubtfireConstants),
       TestBed.inject(MatDialog),
       TestBed.inject(FileDownloaderService),
+      (options.workingFiles as unknown as SubmissionWorkingFilesService) ??
+        TestBed.inject(SubmissionWorkingFilesService),
     );
     built.files = options.files ?? {
       file0: {name: 'Worksheet', type: 'document'},
@@ -63,6 +108,13 @@ describe('SubmissionFileUploadComponent', () => {
           ? Promise.reject(previousFiles)
           : Promise.resolve(previousFiles),
       );
+    }
+
+    if (options.workingFiles) {
+      built.savedFilesTask = TASK;
+      if (options.submittedBefore) {
+        built.previousFilesUrl = PREVIOUS_FILES_URL;
+      }
     }
 
     readyStates = [];
@@ -484,6 +536,156 @@ describe('SubmissionFileUploadComponent', () => {
 
       await fillAllRows();
       expect(component.isReady).toBe(true);
+    });
+  });
+
+  describe('saved files', () => {
+    const allSaved = (overrides: Partial<SubmissionWorkingFile> = {}): SubmissionWorkingFile[] => [
+      savedFile('file0', 'worksheet.pdf', overrides),
+      savedFile('file1', 'list.cpp', overrides),
+      savedFile('file2', 'notes.jpg', overrides),
+    ];
+
+    function buildSaved(
+      workingFiles: ReturnType<typeof fakeWorkingFiles>,
+      options: {submittedBefore?: boolean; requireChangedFile?: boolean} = {},
+    ): void {
+      component.ngOnDestroy();
+      component = build({workingFiles, ...options});
+    }
+
+    it('starts with the files saved so far', async () => {
+      const workingFiles = fakeWorkingFiles({
+        files: [savedFile('file1', 'list.cpp')],
+        previous_versions: [],
+      });
+      buildSaved(workingFiles);
+      await settle();
+
+      expect(workingFiles.fillFromLastSubmission).not.toHaveBeenCalled();
+      expect(workingFiles.download).toHaveBeenCalledWith(TASK, 'file1');
+      expect(component.selectedCount).toBe(1);
+      expect(component.rows[1].file?.name).toBe('list.cpp');
+      expect(component.rows[1].sha256).toBe('sha:file1');
+      expect(component.rows[1].fromLastSubmission).toBe(false);
+    });
+
+    it('fills from the last submission once, when nothing is saved yet', async () => {
+      const workingFiles = fakeWorkingFiles(
+        {files: [], previous_versions: []},
+        {
+          files: allSaved({changed_since_submission: false}).map((file) => ({
+            ...file,
+            previous_sha256: file.sha256,
+          })),
+          previous_versions: ['file0', 'file1', 'file2'],
+        },
+      );
+      buildSaved(workingFiles, {submittedBefore: true, requireChangedFile: true});
+      await settle();
+
+      expect(workingFiles.fillFromLastSubmission).toHaveBeenCalledWith(TASK);
+      expect(component.selectedCount).toBe(3);
+      expect(component.rows.every((row) => row.fromLastSubmission)).toBe(true);
+      expect(component.rows.some((row) => component.canUndo(row))).toBe(false);
+      expect(component.isReady).toBe(false);
+      expect(component.showUnchangedMessage).toBe(true);
+    });
+
+    it('saves a chosen file straight away and shows its progress', async () => {
+      const workingFiles = fakeWorkingFiles({files: [], previous_versions: []});
+      const upload: Subject<unknown> = new Subject();
+      workingFiles.upload.mockReturnValue(upload);
+      buildSaved(workingFiles);
+      await settle();
+
+      const file = makeFile('worksheet.pdf');
+      component.setFile(component.rows[0], file);
+      expect(workingFiles.upload).toHaveBeenCalledWith(TASK, 'file0', file);
+
+      upload.next({type: HttpEventType.UploadProgress, loaded: 50, total: 100});
+      expect(component.rows[0].uploadProgress).toBe(50);
+      expect(component.isCheckingFiles).toBe(true);
+
+      upload.next(new HttpResponse({body: savedFile('file0', 'worksheet.pdf')}));
+      expect(component.rows[0].uploadProgress).toBeNull();
+      expect(component.rows[0].file).toBe(file);
+      expect(component.rows[0].sha256).toBe('sha:file0');
+      expect(component.isCheckingFiles).toBe(false);
+    });
+
+    it('shows the server error on the row and keeps the saved file when saving fails', async () => {
+      const workingFiles = fakeWorkingFiles({
+        files: [savedFile('file0', 'worksheet.pdf')],
+        previous_versions: [],
+      });
+      workingFiles.upload.mockReturnValue(
+        throwError(() => ({error: 'Submissions are closed for this task.'})),
+      );
+      buildSaved(workingFiles);
+      await settle();
+
+      component.setFile(component.rows[0], makeFile('new.pdf'));
+
+      expect(component.rows[0].uploadError).toBe('Submissions are closed for this task.');
+      expect(component.rows[0].file?.name).toBe('worksheet.pdf');
+      expect(component.rows[0].uploadProgress).toBeNull();
+    });
+
+    it('removes a saved file and puts back the submitted one on Undo', async () => {
+      const workingFiles = fakeWorkingFiles({
+        files: [savedFile('file0', 'mine.pdf', {previous_sha256: 'sha:old'})],
+        previous_versions: ['file0'],
+      });
+      workingFiles.restore.mockReturnValue(
+        of(
+          savedFile('file0', 'worksheet.pdf', {
+            sha256: 'sha:old',
+            previous_sha256: 'sha:old',
+            changed_since_submission: false,
+          }),
+        ),
+      );
+      buildSaved(workingFiles);
+      await settle();
+
+      component.removeFile(component.rows[0]);
+      expect(workingFiles.remove).toHaveBeenCalledWith(TASK, 'file0');
+      await vi.waitFor(() => expect(component.rows[0].file).toBeNull());
+      expect(component.canUndo(component.rows[0])).toBe(true);
+
+      component.undoRow(component.rows[0]);
+      expect(workingFiles.restore).toHaveBeenCalledWith(TASK, 'file0');
+      await vi.waitFor(() => expect(component.rows[0].file?.name).toBe('worksheet.pdf'));
+      expect(component.rows[0].fromLastSubmission).toBe(true);
+      expect(component.canUndo(component.rows[0])).toBe(false);
+    });
+
+    it('clears every saved file', async () => {
+      const workingFiles = fakeWorkingFiles({files: allSaved(), previous_versions: []});
+      buildSaved(workingFiles);
+      await settle();
+
+      component.clearAll();
+
+      expect(workingFiles.clear).toHaveBeenCalledWith(TASK);
+      expect(component.selectedCount).toBe(0);
+    });
+
+    it('submits the saved files by sending only the submission details', async () => {
+      buildSaved(fakeWorkingFiles({files: allSaved(), previous_versions: []}));
+      component.payload = {trigger: 'ready_for_feedback', comment: 'Done'};
+      await settle();
+
+      component.startUpload();
+
+      const request = httpMock.expectOne(SUBMIT_URL);
+      expect(request.request.method).toBe('POST');
+      const body = request.request.body as FormData;
+      expect(body.has('file0')).toBe(false);
+      expect(body.get('trigger')).toBe('ready_for_feedback');
+      expect(body.get('comment')).toBe('Done');
+      request.flush(JSON.stringify({id: 5, status: 'ready_for_feedback'}));
     });
   });
 });
