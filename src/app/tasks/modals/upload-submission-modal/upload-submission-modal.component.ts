@@ -94,6 +94,9 @@ export class UploadSubmissionModalComponent implements OnInit, OnDestroy {
     !this.data.isTestSubmission && this.task.submissionDate
       ? this.task.submittedFilesUrl()
       : undefined;
+  // Save each file on the server as it's chosen, except for convenor test submissions, which
+  // keep sending all files together to their own endpoint.
+  public readonly savedFilesTask = this.data.isTestSubmission ? undefined : this.task;
   // On Fix & Resubmit at least one file must change. The task's status is already switched
   // before the dialog opens, so check the original status.
   public readonly requireChangedFile =
