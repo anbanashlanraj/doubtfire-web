@@ -20,7 +20,13 @@
 
     @if (loadingPreviousFiles) {
       <div class="flex flex-col gap-1 text-sm text-gray-600">
-        <span>Loading the files from your last submission…</span>
+        <span>
+          {{
+            savedFilesTask
+              ? 'Loading your saved files…'
+              : 'Loading the files from your last submission…'
+          }}
+        </span>
         <mat-progress-bar mode="indeterminate"></mat-progress-bar>
       </div>
     }
@@ -116,7 +122,15 @@
                 </span>
               }
             </span>
-            @if (row.invalid && row.tooLarge) {
+            @if (row.uploadProgress !== null) {
+              <span class="flex items-center gap-2 text-sm text-gray-500">
+                Saving… {{ row.uploadProgress }}%
+                <mat-progress-bar class="max-w-40" mode="determinate" [value]="row.uploadProgress">
+                </mat-progress-bar>
+              </span>
+            } @else if (row.uploadError) {
+              <span class="text-sm text-red-600">{{ row.uploadError }}</span>
+            } @else if (row.invalid && row.tooLarge) {
               <span class="text-sm text-red-600">
                 File is too large. The limit is {{ maxFileSizeMb }} MB per file.
               </span>
